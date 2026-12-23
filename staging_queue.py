@@ -381,7 +381,7 @@ def _normalize_segment_resolutions(segment_files: list, merge_dir: str) -> list:
     return normalized
 
 
-def package_and_publish_queue(user: str, access_token: str = None) -> dict:
+def package_and_publish_queue(user: str, access_token: str = None, work_dir: str = None) -> dict:
     """
     Gom tất cả các video trong Staging Queue của streamer:
     1. Tải về máy nếu chưa có sẵn.
@@ -437,7 +437,8 @@ def package_and_publish_queue(user: str, access_token: str = None) -> dict:
                         pass
                     return {"ok": True, "message": "Queue trống, không có phân đoạn nào"}
 
-            merge_dir = os.path.join(BASE_DIR, user, "_staging_merge")
+            work_base = work_dir or BASE_DIR
+            merge_dir = os.path.join(work_base, user, "_staging_merge")
             os.makedirs(merge_dir, exist_ok=True)
 
             local_segment_files = []
@@ -501,7 +502,7 @@ def package_and_publish_queue(user: str, access_token: str = None) -> dict:
                     out_name = f"{first_base}_merged.mp4"
                 if out_name in all_input_names:
                     out_name = f"{first_base}_merged_{int(time.time()) % 10000}.mp4"
-                final_output_file = os.path.join(os.path.join(BASE_DIR, user), out_name)
+                final_output_file = os.path.join(os.path.join(work_base, user), out_name)
 
                 if len(local_segment_files) > 1:
                     local_segment_files = _normalize_segment_resolutions(local_segment_files, merge_dir)
@@ -582,6 +583,7 @@ def package_and_publish_queue(user: str, access_token: str = None) -> dict:
                         thumb_source=thumb_f,
                         drive_file_id=drive_file_id,
                         drive_thumb_id=drive_thumb_id,
+                        duration_seconds=total_dur,
                         source="staging_queue"
                     ))
                     if supabase_ok:
@@ -694,7 +696,7 @@ def package_and_publish_queue(user: str, access_token: str = None) -> dict:
     finally:
         lock.release()
 
-def check_and_flush_idle_queues(access_token: str = None) -> list:
+def check_and_flush_idle_queues(access_token: str = None, work_dir: str = None, only_force_merge: bool = False) -> list:
     """
     Quét toàn bộ hàng đợi Staging trên Google Drive:
     Nếu một streamer không live trong vòng 24 tiếng (MAX_IDLE_SECONDS) và có video dở dang trong Queue:
@@ -741,9 +743,15 @@ def check_and_flush_idle_queues(access_token: str = None) -> list:
 
                 if force_merge:
                     _log(f"🎬 [@{user}] Nhận yêu cầu gộp video thủ công (force_merge). Bắt đầu gộp {len(segments)} phân đoạn ngay lập tức...")
-                    res_pkg = package_and_publish_queue(user, access_token=access_token)
+                    pkg_kwargs = {"access_token": access_token}
+                    if work_dir:
+                        pkg_kwargs["work_dir"] = work_dir
+                    res_pkg = package_and_publish_queue(user, **pkg_kwargs)
                     if res_pkg.get("ok"):
                         flushed_users.append(user)
+                    continue
+
+                if only_force_merge:
                     continue
 
                 # Nếu đã quá 5 phút không có phiên live mới (streamer đã offline)

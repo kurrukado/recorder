@@ -34,22 +34,26 @@ def _secret_from_config(key_name: str) -> str:
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://jetwtqakyxjcffbwhhot.supabase.co").rstrip("/")
 SUPABASE_KEY = (
-    os.environ.get("SUPABASE_ANON_KEY")
+    os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    or os.environ.get("SUPABASE_ANON_KEY")
     or os.environ.get("SUPABASE_KEY")
     or _secret_from_config("supabase_key")
 )
 STORAGE_BUCKET = "covers"
 
 if not SUPABASE_KEY:
-    print("[SUPABASE-SYNC] [!] Chưa có SUPABASE_KEY (env SUPABASE_KEY/SUPABASE_ANON_KEY "
+    print("[SUPABASE-SYNC] [!] Chưa có SUPABASE_KEY (env SUPABASE_SERVICE_ROLE_KEY/SUPABASE_KEY/SUPABASE_ANON_KEY "
           "hoặc khóa supabase_key trong config.json) -> đồng bộ Supabase sẽ KHÔNG hoạt động.")
 
-def get_supabase_headers(content_type: str = "application/json"):
-    return {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
-        "Content-Type": content_type
+def get_supabase_headers(content_type: str = "application/json", auth_key: Optional[str] = None):
+    key = auth_key if auth_key is not None else SUPABASE_KEY
+    headers = {
+        "apikey": key,
+        "Content-Type": content_type,
     }
+    if key and not str(key).startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
 
 def fetch_recording_preferences() -> Optional[dict]:
     """None means unavailable; never confuse a failed read with everyone enabled."""
@@ -366,6 +370,7 @@ def sync_recording_to_supabase(
     cdn_download_url: Optional[str] = None,
     drive_file_id: Optional[str] = None,
     drive_thumb_id: Optional[str] = None,
+    duration_seconds: Optional[float] = None,
     source: str = "cloud_daemon"
 ) -> bool:
     """
@@ -456,13 +461,12 @@ def sync_recording_to_supabase(
             if val:
                 row_data[key] = val
 
+        if duration_seconds and float(duration_seconds) > 0:
+            row_data["duration_seconds"] = int(round(float(duration_seconds)))
+
         rest_url = f"{SUPABASE_URL}/rest/v1/tiktok_recordings?on_conflict=filename"
-        headers = {
-            "apikey": SUPABASE_KEY,
-            "Authorization": f"Bearer {SUPABASE_KEY}",
-            "Content-Type": "application/json",
-            "Prefer": "resolution=merge-duplicates,return=representation"
-        }
+        headers = get_supabase_headers("application/json")
+        headers["Prefer"] = "resolution=merge-duplicates,return=representation"
 
         for attempt in range(3):
             res = None

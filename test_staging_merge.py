@@ -115,6 +115,50 @@ class StagingMergeTests(unittest.TestCase):
         self.assertIn("fid_2", deleted_fids)
         self.assertNotIn("merged_drive_fid", deleted_fids)
 
+    def test_supabase_headers_omit_bearer_for_opaque_secret_key(self):
+        with patch.object(supabase_sync, "SUPABASE_KEY", "sb_secret_test_key"):
+            headers = supabase_sync.get_supabase_headers()
+        self.assertEqual(headers["apikey"], "sb_secret_test_key")
+        self.assertNotIn("Authorization", headers)
+
+        with patch.object(supabase_sync, "SUPABASE_KEY", "eyJ.jwt.token"):
+            jwt_headers = supabase_sync.get_supabase_headers()
+        self.assertEqual(jwt_headers["Authorization"], "Bearer eyJ.jwt.token")
+
+    def test_only_force_merge_ignores_idle_queues_and_forwards_work_dir(self):
+        import tempfile
+        import record_worker_media
+
+        idle_manifest = {
+            "user": "bob",
+            "segments": [{"filename": "bob_part1.mp4", "file_id": "f1", "duration": 300.0}],
+            "last_live_time": 0,
+            "force_merge": False,
+        }
+        folders_resp = MagicMock(status_code=200)
+        folders_resp.json.return_value = {"files": [{"id": "st_bob", "name": "bob"}]}
+        folders_resp.__enter__.return_value = folders_resp
+        folders_resp.__exit__.return_value = False
+
+        with patch("gdrive_manager.get_access_token", return_value="fake_tok"), \
+             patch("gdrive_manager.find_or_create_folder", return_value="root_fid"), \
+             patch("requests.get", return_value=folders_resp), \
+             patch("staging_queue.get_staging_manifest", return_value=idle_manifest), \
+             patch("staging_queue.package_and_publish_queue") as mock_pkg:
+            flushed = staging_queue.check_and_flush_idle_queues(
+                access_token="fake_tok", work_dir="/tmp/merge", only_force_merge=True,
+            )
+            self.assertEqual(flushed, [])
+            mock_pkg.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spool = Path(tmpdir)
+            with patch("staging_queue.check_and_flush_idle_queues", return_value=["alice"]) as mock_flush:
+                res = record_worker_media._poll_staging_merges(spool)
+            self.assertEqual(res, ["alice"])
+            self.assertTrue((spool / "merge").is_dir())
+            mock_flush.assert_called_once_with(work_dir=str(spool / "merge"), only_force_merge=True)
+
 
 if __name__ == "__main__":
     unittest.main()

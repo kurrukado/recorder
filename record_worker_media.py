@@ -36,6 +36,8 @@ NORMALIZE_INPUTS = 8
 UPSCALE_SHORT_EDGE = 1080
 LOCAL_CACHE_LIMIT = 2
 LOCAL_CACHE_TTL_SECONDS = 30 * 60
+MERGE_POLL_SECONDS = 20
+MERGE_ERROR_BACKOFF_SECONDS = 60
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}")
 HANDLE = re.compile(r"[a-z0-9_.]{1,64}")
 LOCAL_FILENAME = re.compile(r".+_part\d+_([0-9a-f]{24})\.mp4")
@@ -851,6 +853,17 @@ def _maintain_local_cache(spool, published, *, evict_all=False):
         _run_local_job(maintain, manifest, job)
 
 
+def _poll_staging_merges(spool):
+    import staging_queue
+
+    merge_root = spool / "merge"
+    merge_root.mkdir(parents=True, exist_ok=True)
+    return staging_queue.check_and_flush_idle_queues(
+        work_dir=str(merge_root),
+        only_force_merge=True,
+    )
+
+
 def _run_lanes(spool, stop_event, backend):
     from record_disk import DiskPressure, spool_reserve_bytes
 
@@ -862,12 +875,22 @@ def _run_lanes(spool, stop_event, backend):
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="finalize") as finalizers, \
             ThreadPoolExecutor(max_workers=2, thread_name_prefix="transfer") as transfers:
         finalize_task = None
+        merge_task = None
         active = {}
         next_restore = 0
+        next_merge = 0
         while not stop_event.is_set():
             if finalize_task and finalize_task[0].done():
                 finalize_task[0].result()
                 finalize_task = None
+            if merge_task and merge_task.done():
+                try:
+                    flushed = merge_task.result()
+                    next_merge = 0 if flushed else time.monotonic() + MERGE_POLL_SECONDS
+                except Exception as error:
+                    LOG.warning("Staging merge poll failed: %s", error)
+                    next_merge = time.monotonic() + MERGE_ERROR_BACKOFF_SECONDS
+                merge_task = None
             for future, identity in list(active.items()):
                 if not future.done():
                     continue
@@ -906,11 +929,14 @@ def _run_lanes(spool, stop_event, backend):
                     break
                 action = lambda p=path, j=job: _publish_job(spool, p, j, backend)
                 active[transfers.submit(_run_local_job, action, path, job)] = path
-            if finalize_task is None and finalizations:
+            if finalize_task is None and merge_task is None and finalizations:
                 path, job = min(finalizations, key=lambda item: item[1]["recorded_at"])
                 upscale = pending == 1 and not pressure.blocked
                 action = lambda p=path, j=job, allow=upscale: _finalize_job(spool, p, j, allow_upscale=allow)
                 finalize_task = finalizers.submit(_run_local_job, action, path, job), path
+            elif (finalize_task is None and merge_task is None and not finalizations
+                  and not pressure.blocked and time.monotonic() >= next_merge):
+                merge_task = finalizers.submit(_poll_staging_merges, spool)
 
             if (backend.r2_enabled and not pressure.blocked and len(active) < 2 and None not in active.values()
                     and time.monotonic() >= next_restore):
