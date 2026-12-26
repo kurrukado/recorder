@@ -371,10 +371,12 @@ def _normalize_segment_resolutions(segment_files: list, merge_dir: str) -> list:
             norm_path,
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=600)
             if proc.returncode == 0 and os.path.exists(norm_path) and os.path.getsize(norm_path) > 50000:
                 normalized.append(norm_path)
                 continue
+            stderr_tail = (proc.stderr or "").strip()[-400:]
+            _log(f"[!] Chuẩn hóa độ phân giải {os.path.basename(seg)} thất bại (rc={proc.returncode}): {stderr_tail}")
         except Exception as norm_err:
             _log(f"[!] Lỗi chuẩn hóa độ phân giải {os.path.basename(seg)}: {norm_err}")
         normalized.append(seg)
@@ -749,6 +751,17 @@ def check_and_flush_idle_queues(access_token: str = None, work_dir: str = None, 
                     res_pkg = package_and_publish_queue(user, **pkg_kwargs)
                     if res_pkg.get("ok"):
                         flushed_users.append(user)
+                    else:
+                        attempts = int(manifest.get("force_merge_attempts", 0)) + 1
+                        manifest["force_merge_attempts"] = attempts
+                        manifest["last_error"] = str(res_pkg.get("error", ""))[:500]
+                        if attempts >= 3:
+                            manifest["force_merge"] = False
+                            _log(f"[!] [@{user}] Gộp thủ công thất bại {attempts} lần liên tiếp — tắt force_merge để tránh lặp vô hạn: {manifest['last_error']}")
+                        try:
+                            save_staging_manifest(user, u_staging_id, manifest, access_token=access_token)
+                        except Exception:
+                            pass
                     continue
 
                 if only_force_merge:

@@ -31,12 +31,15 @@ from config_lock import streamer_recording_lock
 LOG = logging.getLogger(__name__)
 R2_RETENTION = timedelta(days=14)
 RESTORE_LEASE = 300
+MERGE_LEASE = 600
 MAX_ATTEMPTS = 5
+MERGE_MAX_ATTEMPTS = 3
+MIN_MERGE_SEGMENT_BYTES = 250_000
 NORMALIZE_INPUTS = 8
 UPSCALE_SHORT_EDGE = 1080
 LOCAL_CACHE_LIMIT = 2
 LOCAL_CACHE_TTL_SECONDS = 30 * 60
-MERGE_POLL_SECONDS = 20
+MERGE_POLL_SECONDS = 10
 MERGE_ERROR_BACKOFF_SECONDS = 60
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}")
 HANDLE = re.compile(r"[a-z0-9_.]{1,64}")
@@ -568,6 +571,17 @@ class MediaBackend:
         expires = (_now() + timedelta(seconds=RESTORE_LEASE)).isoformat()
         return self.update_restore(job, owner, {"lease_until": expires})
 
+    def update_merge(self, job, owner, changes):
+        now = _now().isoformat()
+        return bool(self.request("PATCH", "record_worker_jobs", params={
+            "job_key": f"eq.{job['job_key']}", "status": "eq.running", "lease_owner": f"eq.{owner}",
+            "lease_until": f"gt.{now}",
+        }, body={**changes, "updated_at": now}, prefer="return=representation"))
+
+    def renew_merge(self, job, owner):
+        expires = (_now() + timedelta(seconds=MERGE_LEASE)).isoformat()
+        return self.update_merge(job, owner, {"lease_until": expires})
+
     def restore(self, spool, job, owner):
         filename, username, drive_id = (job[key] for key in ("filename", "username", "drive_file_id"))
         if (not filename.lower().endswith(".mp4") or not re.fullmatch(r"[^/\\\x00-\x1f\x7f]{1,300}", filename)
@@ -628,6 +642,10 @@ class DiskDeferred(RuntimeError):
 
 
 class InvalidRestore(ValueError):
+    pass
+
+
+class PermanentMergeError(ValueError):
     pass
 
 
@@ -853,15 +871,282 @@ def _maintain_local_cache(spool, published, *, evict_all=False):
         _run_local_job(maintain, manifest, job)
 
 
-def _poll_staging_merges(spool):
-    import staging_queue
+def _merge_base_name(filename):
+    raw_base = os.path.splitext(os.path.basename(str(filename or "").strip()))[0]
+    return re.sub(
+        r"(?:_part\d+|_p\d+|_seg\d+|_full|_merged(?:_\d+)?)+$",
+        "",
+        raw_base,
+        flags=re.IGNORECASE,
+    ) or raw_base
+
+
+def _resolve_merge_output_name(backend, username, ordered_filenames, preferred_name=""):
+    first_base = _merge_base_name(ordered_filenames[0])
+    taken = {str(fn).strip() for fn in ordered_filenames if fn}
+    escaped = first_base.replace("\\", "\\\\").replace("*", "\\*")
+    try:
+        rows = backend.request("GET", "tiktok_recordings", params={
+            "username": f"eq.{username}",
+            "filename": f"ilike.{escaped}*",
+            "select": "filename",
+            "limit": 200,
+        }) or []
+        for row in rows:
+            fn = str((row or {}).get("filename") or "").strip()
+            if fn:
+                taken.add(fn)
+    except Exception as error:
+        LOG.warning("Could not check existing filenames for @%s: %s", username, error)
+
+    preferred = os.path.basename(str(preferred_name or "").strip())
+    if (preferred and preferred == str(preferred_name or "").strip()
+            and preferred.lower().endswith(".mp4") and preferred not in taken):
+        return preferred
+    full_candidate = f"{first_base}_full.mp4"
+    if full_candidate not in taken:
+        return full_candidate
+    merged_candidate = f"{first_base}_merged.mp4"
+    if merged_candidate not in taken:
+        return merged_candidate
+    for idx in range(2, 1000):
+        candidate = f"{first_base}_merged_{idx}.mp4"
+        if candidate not in taken:
+            return candidate
+    return f"{first_base}_merged_{int(time.time())}.mp4"
+
+
+def _set_merge_stage(backend, job, owner, payload, stage):
+    payload["stage"] = stage
+    if not backend.update_merge(job, owner, {"payload": payload}):
+        raise LeaseLost()
+
+
+def _merge_recorded_at_iso(first_seg):
+    for key in ("recorded_at_iso", "created_at_iso"):
+        val = first_seg.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    ts = first_seg.get("created_at_ts")
+    if isinstance(ts, (int, float)) and ts > 0:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    return _now().isoformat()
+
+
+def _run_merge_job(spool, backend, job, owner):
+    username = str(job.get("username") or "").strip().lstrip("@").lower()
+    if not HANDLE.fullmatch(username) or username in {".", ".."}:
+        raise PermanentMergeError("Username streamer không hợp lệ")
+
+    raw_payload = job.get("payload")
+    if not isinstance(raw_payload, dict):
+        raise PermanentMergeError("Thiếu dữ liệu payload cho tác vụ gộp video")
+    payload = dict(raw_payload)
+    segments = payload.get("segments")
+    if not isinstance(segments, list) or len(segments) < 2 or len(segments) > 10:
+        raise PermanentMergeError("Danh sách phân đoạn gộp không hợp lệ (cần 2–10 video)")
+
+    cleaned_segments = []
+    total_bytes = 0
+    for seg in segments:
+        if not isinstance(seg, dict):
+            raise PermanentMergeError("Thông tin phân đoạn gộp không hợp lệ")
+        fn = str(seg.get("filename") or "").strip()
+        fid = str(seg.get("drive_file_id") or "").strip()
+        if not fn or not fn.lower().endswith(".mp4") or not IDENTIFIER.fullmatch(fid):
+            raise PermanentMergeError(f"Phân đoạn không hợp lệ: {fn or fid or 'unknown'}")
+        sz = max(0, int(seg.get("size_bytes") or 0))
+        total_bytes += sz
+        cleaned_segments.append({**seg, "filename": fn, "drive_file_id": fid, "size_bytes": sz})
+
+    if not backend.is_monitored(username):
+        raise PermanentMergeError(f"Streamer @{username} không còn trong danh sách theo dõi")
+
+    from record_disk import spool_reserve_bytes
+
+    required_free = int(total_bytes * 2.5) + spool_reserve_bytes(spool)
+    if shutil.disk_usage(spool).free < required_free:
+        raise DiskDeferred("Không đủ dung lượng đĩa tạm để gộp video")
+
+    ordered_filenames = [s["filename"] for s in cleaned_segments]
+    out_name = _resolve_merge_output_name(
+        backend,
+        username,
+        ordered_filenames,
+        payload.get("expected_filename") or job.get("filename") or "",
+    )
+    payload["expected_filename"] = out_name
 
     merge_root = spool / "merge"
     merge_root.mkdir(parents=True, exist_ok=True)
-    return staging_queue.check_and_flush_idle_queues(
-        work_dir=str(merge_root),
-        only_force_merge=True,
-    )
+    job_dir = merge_root / f"job-{uuid.uuid4().hex[:12]}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        token = gdrive_manager.get_access_token()
+        if not token:
+            raise RuntimeError("Không có Google Drive access token")
+
+        _set_merge_stage(backend, job, owner, payload, "downloading")
+        local_paths = []
+        for idx, seg in enumerate(cleaned_segments):
+            fid = seg["drive_file_id"]
+            fn = seg["filename"]
+            try:
+                metadata = _drive_metadata(fid, token)
+            except requests.HTTPError as http_err:
+                status = http_err.response.status_code if http_err.response is not None else None
+                if status == 404:
+                    raise PermanentMergeError(f"Không tìm thấy file '{fn}' trên Google Drive") from http_err
+                raise
+            if metadata.get("trashed"):
+                raise PermanentMergeError(f"File '{fn}' đã bị xóa vào thùng rác Google Drive")
+            if not metadata.get("capabilities", {}).get("canDownload", True):
+                raise PermanentMergeError(f"Không có quyền tải file '{fn}' từ Google Drive")
+
+            local_path = job_dir / f"seg_{idx:02d}.mp4"
+            if not gdrive_manager.download_file_from_drive(fid, str(local_path), access_token=token):
+                raise RuntimeError(f"Tải phân đoạn '{fn}' từ Google Drive thất bại")
+            if not local_path.is_file() or local_path.stat().st_size <= MIN_MERGE_SEGMENT_BYTES:
+                raise PermanentMergeError(f"Phân đoạn '{fn}' tải về bị rỗng hoặc lỗi kích thước")
+            local_paths.append(local_path)
+
+        _set_merge_stage(backend, job, owner, payload, "merging")
+        probes = [_probe(path) for path in local_paths]
+        durations = [probe[2] for probe in probes]
+        if any(not math.isfinite(d) or d <= 0 for d in durations):
+            raise PermanentMergeError("Không đọc được thời lượng hợp lệ từ phân đoạn video")
+
+        output_path = job_dir / out_name
+        merged_ok = False
+        if _compatible(probes):
+            try:
+                _copy(local_paths, durations, output_path)
+                _validate_output(output_path, durations)
+                merged_ok = True
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as copy_err:
+                LOG.info("Merge stream-copy rejected for @%s (%s), falling back to normalize", username, copy_err)
+                output_path.unlink(missing_ok=True)
+        if not merged_ok:
+            _normalize(local_paths, probes, output_path, upscale=False)
+            _validate_output(output_path, durations)
+
+        if not output_path.is_file() or output_path.stat().st_size <= MIN_MERGE_SEGMENT_BYTES:
+            raise RuntimeError("Video sau khi ghép không hợp lệ hoặc quá nhỏ")
+
+        probed_duration = _probe(output_path)[2]
+
+        _set_merge_stage(backend, job, owner, payload, "uploading")
+        thumb_path = output_path.with_suffix(".jpg")
+        try:
+            extracted = extract_middle_thumbnail(str(output_path), str(thumb_path))
+            if extracted and Path(extracted).is_file() and Path(extracted).resolve() != thumb_path.resolve():
+                shutil.copy2(extracted, thumb_path)
+        except Exception as thumb_err:
+            LOG.warning("Merge thumbnail extraction failed for %s: %s", out_name, thumb_err)
+
+        new_drive_id = backend.archive(username, output_path)
+
+        _set_merge_stage(backend, job, owner, payload, "publishing")
+        publish_job = {
+            "username": username,
+            "filename": out_name,
+            "drive_file_id": new_drive_id,
+            "archive_size": output_path.stat().st_size,
+            "recorded_at": _merge_recorded_at_iso(cleaned_segments[0]),
+            "duration_seconds": probed_duration,
+        }
+        if not backend.publish(publish_job, output_path):
+            raise RuntimeError(f"Đồng bộ bản ghi gộp '{out_name}' lên Supabase thất bại")
+
+        if payload.get("delete_originals", True):
+            _set_merge_stage(backend, job, owner, payload, "cleaning")
+            for seg in cleaned_segments:
+                fid = seg["drive_file_id"]
+                if fid and fid != new_drive_id:
+                    try:
+                        gdrive_manager.delete_file_drive(fid, access_token=token)
+                    except Exception as del_drive_err:
+                        LOG.warning("Could not delete old Drive segment %s after merge: %s", fid, del_drive_err)
+            old_filenames = [fn for fn in ordered_filenames if fn != out_name]
+            if old_filenames:
+                try:
+                    supabase_sync.delete_recordings_from_supabase(username, old_filenames)
+                except Exception as del_sb_err:
+                    LOG.warning("Could not delete old Supabase rows after merge for @%s: %s", username, del_sb_err)
+
+        payload["stage"] = "done"
+        payload["result_filename"] = out_name
+        return out_name, new_drive_id, payload
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def _merge_next(spool, backend):
+    owner = f"merge:{uuid.uuid4().hex}"
+    claimed = backend.request("POST", "rpc/record_worker_claim_job", body={
+        "p_kind": "merge", "p_owner": owner, "p_ttl_seconds": MERGE_LEASE,
+    })
+    if not claimed:
+        return False
+    job = claimed[0]
+    payload = dict(job["payload"]) if isinstance(job.get("payload"), dict) else {}
+    done = threading.Event()
+
+    def keep_lease():
+        while not done.wait(MERGE_LEASE / 4):
+            try:
+                if not backend.renew_merge(job, owner):
+                    break
+            except requests.RequestException as error:
+                LOG.warning("Merge lease refresh failed: %s", error)
+
+    heartbeat = threading.Thread(target=keep_lease, name="merge-lease", daemon=True)
+    heartbeat.start()
+    try:
+        out_name, new_drive_id, final_payload = _run_merge_job(spool, backend, job, owner)
+        changes = {
+            "status": "ready",
+            "filename": out_name,
+            "drive_file_id": new_drive_id,
+            "last_error": None,
+            "payload": final_payload,
+        }
+    except LeaseLost:
+        LOG.warning("Merge lease lost for @%s", job.get("username"))
+        return True
+    except DiskDeferred as error:
+        payload["stage"] = "queued"
+        changes = {
+            "status": "queued",
+            "attempts": max(0, int(job.get("attempts") or 1) - 1),
+            "available_at": (_now() + timedelta(seconds=30)).isoformat(),
+            "last_error": str(error)[:500],
+            "payload": payload,
+        }
+    except PermanentMergeError as error:
+        LOG.warning("Merge job @%s failed permanently: %s", job.get("username"), error)
+        payload["stage"] = "failed"
+        changes = {
+            "status": "failed",
+            "last_error": str(error)[:500],
+            "payload": payload,
+        }
+    except Exception as error:
+        LOG.warning("Merge job @%s failed: %s", job.get("username"), error)
+        attempts = int(job.get("attempts") or 1)
+        is_final = attempts >= MERGE_MAX_ATTEMPTS
+        payload["stage"] = "failed" if is_final else "queued"
+        changes = {
+            "status": "failed" if is_final else "queued",
+            "available_at": (_now() + timedelta(seconds=_retry_delay(attempts))).isoformat(),
+            "last_error": str(error)[:500],
+            "payload": payload,
+        }
+    finally:
+        done.set()
+        heartbeat.join()
+    backend.update_merge(job, owner, {**changes, "lease_owner": None, "lease_until": None})
+    return True
 
 
 def _run_lanes(spool, stop_event, backend):
@@ -871,6 +1156,9 @@ def _run_lanes(spool, stop_event, backend):
     restore_dir = spool / "restore"
     restore_dir.mkdir(parents=True, exist_ok=True)
     _cleanup_workdirs(restore_dir, "download-*")
+    merge_dir = spool / "merge"
+    merge_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_workdirs(merge_dir, "job-*")
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="finalize") as finalizers, \
             ThreadPoolExecutor(max_workers=2, thread_name_prefix="transfer") as transfers:
@@ -936,7 +1224,7 @@ def _run_lanes(spool, stop_event, backend):
                 finalize_task = finalizers.submit(_run_local_job, action, path, job), path
             elif (finalize_task is None and merge_task is None and not finalizations
                   and not pressure.blocked and time.monotonic() >= next_merge):
-                merge_task = finalizers.submit(_poll_staging_merges, spool)
+                merge_task = finalizers.submit(_merge_next, spool, backend)
 
             if (backend.r2_enabled and not pressure.blocked and len(active) < 2 and None not in active.values()
                     and time.monotonic() >= next_restore):
