@@ -174,9 +174,11 @@ class StagingMergeTests(unittest.TestCase):
             flushed = staging_queue.check_and_flush_idle_queues(access_token="fake_tok")
 
         self.assertEqual(flushed, [])
-        mock_save.assert_called_once()
-        saved = mock_save.call_args[0][2]
+        self.assertEqual(mock_save.call_count, 2)
+        saved = mock_save.call_args_list[-1][0][2]
         self.assertFalse(saved["force_merge"])
+        self.assertEqual(saved["status"], "failed")
+        self.assertEqual(saved["stage"], "failed")
         self.assertEqual(saved["force_merge_attempts"], 3)
         self.assertEqual(saved["last_error"], "boom")
 

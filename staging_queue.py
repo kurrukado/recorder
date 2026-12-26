@@ -188,6 +188,12 @@ def save_staging_manifest(user: str, user_staging_id: str, manifest_data: dict, 
     }
     if manifest_data.get("force_merge"):
         payload["force_merge"] = True
+    for meta_key in (
+        "status", "stage", "expected_filename", "result_filename",
+        "total_bytes", "enqueued_at", "force_merge_attempts", "last_error",
+    ):
+        if meta_key in manifest_data:
+            payload[meta_key] = manifest_data[meta_key]
     content_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
     try:
@@ -499,11 +505,16 @@ def package_and_publish_queue(user: str, access_token: str = None, work_dir: str
                 all_input_names = set(merged_filenames) | {
                     s.get("filename") for s in segments if s.get("filename")
                 }
-                out_name = f"{first_base}_full.mp4"
-                if out_name in all_input_names:
-                    out_name = f"{first_base}_merged.mp4"
-                if out_name in all_input_names:
-                    out_name = f"{first_base}_merged_{int(time.time()) % 10000}.mp4"
+                preferred_out = os.path.basename(str(manifest.get("expected_filename") or "").strip())
+                if (preferred_out and preferred_out == str(manifest.get("expected_filename") or "").strip()
+                        and preferred_out.lower().endswith(".mp4") and preferred_out not in all_input_names):
+                    out_name = preferred_out
+                else:
+                    out_name = f"{first_base}_full.mp4"
+                    if out_name in all_input_names:
+                        out_name = f"{first_base}_merged.mp4"
+                    if out_name in all_input_names:
+                        out_name = f"{first_base}_merged_{int(time.time()) % 10000}.mp4"
                 final_output_file = os.path.join(os.path.join(work_base, user), out_name)
 
                 if len(local_segment_files) > 1:
@@ -745,6 +756,13 @@ def check_and_flush_idle_queues(access_token: str = None, work_dir: str = None, 
 
                 if force_merge:
                     _log(f"🎬 [@{user}] Nhận yêu cầu gộp video thủ công (force_merge). Bắt đầu gộp {len(segments)} phân đoạn ngay lập tức...")
+                    manifest["status"] = "running"
+                    manifest["stage"] = "merging"
+                    manifest["last_error"] = None
+                    try:
+                        save_staging_manifest(user, u_staging_id, manifest, access_token=access_token)
+                    except Exception:
+                        pass
                     pkg_kwargs = {"access_token": access_token}
                     if work_dir:
                         pkg_kwargs["work_dir"] = work_dir
@@ -757,7 +775,12 @@ def check_and_flush_idle_queues(access_token: str = None, work_dir: str = None, 
                         manifest["last_error"] = str(res_pkg.get("error", ""))[:500]
                         if attempts >= 3:
                             manifest["force_merge"] = False
+                            manifest["status"] = "failed"
+                            manifest["stage"] = "failed"
                             _log(f"[!] [@{user}] Gộp thủ công thất bại {attempts} lần liên tiếp — tắt force_merge để tránh lặp vô hạn: {manifest['last_error']}")
+                        else:
+                            manifest["status"] = "queued"
+                            manifest["stage"] = "queued"
                         try:
                             save_staging_manifest(user, u_staging_id, manifest, access_token=access_token)
                         except Exception:
