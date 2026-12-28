@@ -1425,7 +1425,7 @@ def concat_mp4_segments(segment_files, output_file):
             "-movflags", "+faststart",
             output_file
         ]
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=600)
         if res.returncode == 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 100000:
             # ponytail: segments NOT deleted here — caller deletes after cloud upload confirms
             try:
@@ -1440,9 +1440,10 @@ def concat_mp4_segments(segment_files, output_file):
                     os.remove(output_file)
                 except Exception:
                     pass
+            stderr_tail = (res.stderr or "").strip()[-400:]
             # KHÔNG trả về một phân đoạn đơn lẻ: caller sẽ tưởng đó là file đã ghép,
             # xuất bản 1 đoạn và xóa toàn bộ các đoạn còn lại => mất dữ liệu.
-            print(f"[!] Ghép nối thất bại (returncode={res.returncode}) cho {os.path.basename(output_file)}. "
+            print(f"[!] Ghép nối thất bại (returncode={res.returncode}) cho {os.path.basename(output_file)}: {stderr_tail}. "
                   f"Giữ {len(valid_files)} phân đoạn gốc để xử lý ở lần thử sau.")
             return None
     except Exception as e:

@@ -452,6 +452,7 @@ def package_and_publish_queue(user: str, access_token: str = None, work_dir: str
             local_segment_files = []
             merged_file_ids = []
             merged_filenames = set()
+            failed_downloads = []
             final_output_file = None
             thumb_f = None
             upload_succeeded = False
@@ -475,6 +476,7 @@ def package_and_publish_queue(user: str, access_token: str = None, work_dir: str
                             ok_dl = gdrive_manager.download_file_from_drive(f_id, target_local, access_token=access_token)
                             if not ok_dl:
                                 _log(f"[!] Không thể tải phân đoạn {fn} từ Drive. Bỏ qua phân đoạn này.")
+                                failed_downloads.append(fn)
                                 continue
 
                     if os.path.exists(target_local) and os.path.getsize(target_local) > 250000:
@@ -488,9 +490,10 @@ def package_and_publish_queue(user: str, access_token: str = None, work_dir: str
 
                 force_merge = bool(manifest.get("force_merge", False))
                 if force_merge and len(segments) >= 2 and len(local_segment_files) < len(segments):
+                    missing_desc = ", ".join(failed_downloads) if failed_downloads else f"{len(segments) - len(local_segment_files)} phân đoạn"
                     return {
                         "ok": False,
-                        "error": f"Chỉ tải được {len(local_segment_files)}/{len(segments)} phân đoạn để gộp, giữ nguyên hàng đợi để thử lại"
+                        "error": f"Không tải được phân đoạn {missing_desc} từ Google Drive (file có thể đã bị xóa hoặc lỗi mạng)"
                     }
 
                 # Xác định tên file đầu ra theo thời gian của phân đoạn đầu tiên, tránh trùng tên đầu vào

@@ -383,6 +383,59 @@ class StagingMergeTests(unittest.TestCase):
             self.assertEqual(final_changes["status"], expected_status)
             self.assertIn("network blip", final_changes["last_error"])
 
+    def test_sync_recording_strips_duration_seconds_on_missing_column_400(self):
+        bad_res = MagicMock(
+            status_code=400,
+            text='{"code":"PGRST204","message":"Could not find the \'duration_seconds\' column of \'tiktok_recordings\'"}',
+        )
+        ok_res = MagicMock(status_code=201, text="[]")
+
+        prev_flag = supabase_sync._HAS_DURATION_COLUMN
+        supabase_sync._HAS_DURATION_COLUMN = True
+        try:
+            with patch.object(supabase_sync, "SUPABASE_KEY", "test-key"), \
+                 patch("requests.post", side_effect=[bad_res, ok_res]) as mock_post:
+                ok = supabase_sync.sync_recording_to_supabase(
+                    user="alice",
+                    filename="alice_2026-12-26_12-00-00_full.mp4",
+                    size_bytes=500_000,
+                    drive_file_id="fid_1234567890",
+                    duration_seconds=1200.0,
+                    source="staging_queue",
+                )
+            self.assertTrue(ok)
+            self.assertEqual(mock_post.call_count, 2)
+            self.assertIn("duration_seconds", mock_post.call_args_list[0].kwargs["json"][0])
+            self.assertNotIn("duration_seconds", mock_post.call_args_list[1].kwargs["json"][0])
+            self.assertFalse(supabase_sync._HAS_DURATION_COLUMN)
+        finally:
+            supabase_sync._HAS_DURATION_COLUMN = prev_flag
+
+    def test_download_file_from_drive_fast_fails_on_404_and_retries_transient(self):
+        import tempfile
+        import requests
+        import gdrive_manager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = str(Path(tmpdir) / "seg.mp4")
+
+            res_404 = MagicMock(status_code=404)
+            res_404.__enter__.return_value = res_404
+            res_404.__exit__.return_value = False
+            with patch("requests.get", return_value=res_404) as mock_get:
+                self.assertFalse(gdrive_manager.download_file_from_drive("fid_missing", dest, access_token="tok"))
+                self.assertEqual(mock_get.call_count, 1)
+
+            res_ok = MagicMock(status_code=200)
+            res_ok.iter_content.return_value = [b"x" * 1024]
+            res_ok.__enter__.return_value = res_ok
+            res_ok.__exit__.return_value = False
+            with patch("requests.get", side_effect=[requests.ConnectionError("reset"), res_ok]) as mock_get, \
+                 patch("time.sleep"):
+                self.assertTrue(gdrive_manager.download_file_from_drive("fid_ok", dest, access_token="tok"))
+                self.assertEqual(mock_get.call_count, 2)
+                self.assertEqual(Path(dest).stat().st_size, 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,7 @@ SUPABASE_KEY = (
     or _secret_from_config("supabase_key")
 )
 STORAGE_BUCKET = "covers"
+_HAS_DURATION_COLUMN = True
 
 if not SUPABASE_KEY:
     print("[SUPABASE-SYNC] [!] Chưa có SUPABASE_KEY (env SUPABASE_SERVICE_ROLE_KEY/SUPABASE_KEY/SUPABASE_ANON_KEY "
@@ -461,20 +462,28 @@ def sync_recording_to_supabase(
             if val:
                 row_data[key] = val
 
-        if duration_seconds and float(duration_seconds) > 0:
+        global _HAS_DURATION_COLUMN
+        if _HAS_DURATION_COLUMN and duration_seconds and float(duration_seconds) > 0:
             row_data["duration_seconds"] = int(round(float(duration_seconds)))
 
         rest_url = f"{SUPABASE_URL}/rest/v1/tiktok_recordings?on_conflict=filename"
         headers = get_supabase_headers("application/json")
         headers["Prefer"] = "resolution=merge-duplicates,return=representation"
 
-        for attempt in range(3):
+        attempt = 0
+        while attempt < 3:
             res = None
             try:
-                res = requests.post(rest_url, headers=headers, json=[row_data], timeout=15)
+                res = requests.post(rest_url, headers=headers, json=[dict(row_data)], timeout=15)
                 if res.status_code in (200, 201):
                     print(f"[SUPABASE-SYNC] [✓] Đã upsert video vào Supabase DB: {fname}")
                     return True
+                if (res.status_code == 400 and "duration_seconds" in (res.text or "")
+                        and "duration_seconds" in row_data):
+                    _HAS_DURATION_COLUMN = False
+                    row_data.pop("duration_seconds", None)
+                    print(f"[SUPABASE-SYNC] [i] Bảng tiktok_recordings chưa có cột duration_seconds — tự bỏ qua cột này và thử lại ngay: {fname}")
+                    continue
                 else:
                     print(f"[SUPABASE-SYNC] [!] Lỗi upsert Supabase DB (lần {attempt+1}/3, status {res.status_code}): {res.text}")
             except Exception as req_err:
@@ -482,8 +491,9 @@ def sync_recording_to_supabase(
             finally:
                 if res is not None and hasattr(res, "close"):
                     res.close()
-            if attempt < 2:
-                time.sleep(1.0 * (attempt + 1))
+            attempt += 1
+            if attempt < 3:
+                time.sleep(1.0 * attempt)
         return False
     except Exception as e:
         print(f"[SUPABASE-SYNC] [!] Ngoại lệ khi đồng bộ video lên Supabase: {e}")

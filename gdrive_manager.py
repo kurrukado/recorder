@@ -992,34 +992,59 @@ def delete_streamer_folder_drive(user: str, access_token=None):
         return False, str(e)
 
 def download_file_from_drive(file_id, dest_path, access_token=None):
-    """Tải một file từ Google Drive về đường dẫn cục bộ."""
+    """Tải một file từ Google Drive về đường dẫn cục bộ (retry lỗi mạng/5xx, refresh token 1 lần nếu 401, dừng ngay nếu 404)."""
     if not access_token:
         access_token = get_access_token()
     if not access_token:
         return False
-    headers = {"Authorization": f"Bearer {access_token}"}
     url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
     tmp_dest = dest_path + ".tmp"
-    try:
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-        with requests.get(url, headers=headers, stream=True, timeout=60) as r:
-            r.raise_for_status()
-            with open(tmp_dest, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
-        if os.path.exists(tmp_dest) and os.path.getsize(tmp_dest) > 0:
-            os.replace(tmp_dest, dest_path)
-            return True
-        return False
-    except Exception as e:
-        print(f"[!] Lỗi tải file {file_id} từ Drive: {e}")
-        if os.path.exists(tmp_dest):
-            try:
-                os.remove(tmp_dest)
-            except Exception:
-                pass
-        return False
+    refreshed = False
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    attempt = 0
+    while attempt < 3:
+        headers = {"Authorization": f"Bearer {access_token}"}
+        try:
+            with requests.get(url, headers=headers, stream=True, timeout=(15, 120)) as r:
+                if r.status_code == 404:
+                    print(f"[!] File {file_id} không tồn tại trên Drive (HTTP 404).")
+                    return False
+                if r.status_code == 401 and not refreshed:
+                    refreshed = True
+                    new_token = get_access_token(force_refresh=True)
+                    if new_token:
+                        access_token = new_token
+                        continue
+                r.raise_for_status()
+                with open(tmp_dest, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            if os.path.exists(tmp_dest) and os.path.getsize(tmp_dest) > 0:
+                os.replace(tmp_dest, dest_path)
+                return True
+            return False
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            print(f"[!] Lỗi tải file {file_id} từ Drive (lần {attempt+1}/3, HTTP {status}): {e}")
+            if os.path.exists(tmp_dest):
+                try:
+                    os.remove(tmp_dest)
+                except Exception:
+                    pass
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
+                return False
+        except Exception as e:
+            print(f"[!] Lỗi tải file {file_id} từ Drive (lần {attempt+1}/3): {e}")
+            if os.path.exists(tmp_dest):
+                try:
+                    os.remove(tmp_dest)
+                except Exception:
+                    pass
+        attempt += 1
+        if attempt < 3:
+            time.sleep(2.0 * attempt)
+    return False
 
 def delete_file_drive(file_id, access_token=None):
     """Xóa một file hoặc thư mục đơn lẻ trên Google Drive."""
